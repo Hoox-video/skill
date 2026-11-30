@@ -3,8 +3,10 @@ name: hoox-api
 description: >
   Guide for interacting with the Hoox public API to generate videos programmatically.
   Use when the user asks to create a video via the Hoox API, integrate Hoox into an application,
-  generate scripts or videos programmatically, list voices/avatars, export videos, or manage avatars
-  through the API. Covers authentication, workflow, all endpoints, and credit system.
+  generate scripts or videos programmatically, list voices/avatars, export videos, manage avatars,
+  generate image or video assets, search the media library for B-roll or existing assets by describing
+  what they show, or analyze a video, image or audio (an ad to take inspiration from, a competitor's
+  video, a reference to remake) through the API. Covers authentication, workflow, all endpoints, and credit system.
 ---
 
 # Hoox API
@@ -15,9 +17,9 @@ Full documentation: [docs.hoox.video](https://docs.hoox.video)
 
 ## Prerequisites
 
-1. **Enterprise plan** on [app.hoox.video](https://app.hoox.video) -- API access is Enterprise-only
+1. **Pro or Enterprise plan** on [app.hoox.video](https://app.hoox.video) -- API access requires Pro or higher
 2. **API key** -- generate in Dashboard > Space Settings > API. Format: `hx_live_...`
-3. **Credits** -- every operation (script generation, video generation, export, avatar creation) costs credits
+3. **Credits** -- generation operations (script, video, export, avatar, asset, media analysis) cost credits; searching the library and reading an analysis are free
 
 ## Authentication
 
@@ -135,6 +137,118 @@ curl -H "Authorization: Bearer $HOOX_API_KEY" \
 
 Poll every 5s. Download the MP4 from `result.video_url`.
 
+## Finding Assets in the Library
+
+The workspace's media library holds every image, video and audio the user uploaded, imported or generated. [`GET /asset/search`](#get-assetsearch) finds them **by what they show**: describe the situation or the shot you need in plain language, in any language, and it returns the closest assets with a description of each. File names and words from a description work too.
+
+Search is free. Search **before** generating a clip or asking the user for a file: reusing an asset costs nothing.
+
+**What it is for:**
+
+- **B-roll for a video** -- one search per sequence of the script, then put the chosen `asset_id` in the [`sequence_plan`](#plan-based-generation-sequence_plan) (`media.asset_id`), with `start_at` set to the result's `matched_at_seconds` so the clip starts on the matching scene.
+- **References for a generation** -- a product photo, a character, a place or a style to follow: pass the `asset_id` in `references` of [`/asset/start`](#post-assetstart).
+- **Finding a file again** -- "the beach video from last week": a description plus `created_after`, `type` or `folder_id`.
+
+**Write queries like a shot description** -- subject, action, place, framing:
+
+- `a tired man rubbing his eyes in front of a laptop at night`
+- `close-up of hands applying cream, bathroom mirror`
+- `product bottle on a marble counter, soft morning light`
+- `aerial view of a city at night`
+
+**Read the results before using them.** The search always returns the closest assets, even when nothing in the library fits. Check each result's `relevance` (about 1: answers the query; about 0.5: right subject, wrong action, object or framing; about 0: unrelated; absent: not checked, not necessarily irrelevant) and its `description` (one line per scene for a video, `6s: ...`). If nothing fits, make the query more concrete, narrow it with `type=video` or `folder_id`, or generate the asset.
+
+```bash
+# 1. One search per sequence of the script
+curl -G "https://app.hoox.video/api/public/v1/asset/search" \
+  -H "Authorization: Bearer $HOOX_API_KEY" \
+  --data-urlencode "query=a tired man rubbing his eyes in front of a laptop at night" \
+  -d "type=video" -d "limit=5"
+# -> { "assets": [ { "asset_id": "69f13e7f65c23fd09f4bf202", "type": "video",
+#        "description": "0s: An office at night.\n4s: A man rubs his eyes in front of his laptop.",
+#        "duration_seconds": 9.5, "matched_at_seconds": 4, "relevance": 0.96, ... } ] }
+
+# 2. Use the best match in the plan of /generation/start
+#   { "text": "We waste 3 hours a day",
+#     "media": { "asset_id": "69f13e7f65c23fd09f4bf202", "start_at": 4, "show": "full" } }
+```
+
+## Analyzing a Media
+
+The media analysis reads a video, an image or an audio of up to 10 minutes, from the library or from a public URL, and describes what is in it: the words verbatim and dated word by word, the script's structure, the sequences and their shots, the people and their looks, the places, the product, the music and voices, the visual style and art direction, and the editing (transitions, zooms, captions, overlays).
+
+**What it is for:**
+
+- **Taking inspiration from an ad** (a competitor's video, a top performer): read its script and its sequences, then write a new script on the same structure and build a [`sequence_plan`](#plan-based-generation-sequence_plan), searching the library for B-roll that matches each sequence.
+- **Comparing several videos** quickly (`light`) before working from one.
+- **Answering one precise question** about a media (`reading: "question"`), e.g. "What is the call to action?".
+- **Describing a video precisely enough to remake it** -- its style (`style`) or its editing (`editing`).
+
+**Workflow:**
+
+1. [`POST /analysis/pricing`](#post-analysispricing) -- free: the price and the estimated time.
+2. [`POST /analysis/start`](#post-analysisstart) -- **debits the estimated price at once, with no confirmation step.** Before a `medium` or `max` reading, tell the user the price and wait for their go-ahead.
+3. [`GET /analysis/status/{request_id}`](#get-analysisstatusrequest_id) -- every 10-30s until `status` is `ready` or `failed`.
+4. [`GET /analysis/{media_id}`](#get-analysismedia_id) -- free, as often as needed: ask only the parts you need.
+
+**Readings** (what to read) and **depths** (how far):
+
+| Reading | Gives |
+|---------|-------|
+| `question` | One precise question (3-500 chars), answered in a few sentences. No `depth`. |
+| `script` | The words, verbatim and dated, and their structure. From `medium`: the voice, the diction and the music. |
+| `style` | The visual family and rendering. From `medium`: the art direction. |
+| `full` | Everything but the editing: format, people, places, product, sequences, script. From `medium`: audio, looks, style with art direction. |
+| `editing` | Videos only, never part of `full`: transitions, editing zooms, captions and their emphasized words, overlays. |
+
+| Depth | Use it |
+|-------|--------|
+| `light` | Quick and cheap: to compare several media and pick one |
+| `medium` | To draw strong inspiration from one media |
+| `max` | Everything, double-checked, to reproduce one media identically. The most expensive |
+
+Choose the lightest reading that answers. An image has no script, audio or editing; an audio has only its script and its sound.
+
+**Cost** of a video: credits ≈ base + seconds × per second.
+
+| Reading | `light` | `medium` | `max` |
+|---------|---------|----------|-------|
+| `script` | 0.14 + 0.0048/s | 0.41 + 0.0036/s | 0.34 + 0.014/s |
+| `style` | 0.22 + 0.0059/s | 2.05 + 0.0043/s | 3.52 + 0.025/s |
+| `full` | 0.78 + 0.0064/s | 5.17 + 0.087/s | 6.67 + 0.17/s |
+| `editing` | 0.34 + 0.039/s | 0.70 + 0.061/s | 1.56 + 0.14/s |
+
+For a 30-second video: `script light` 0.28, `full light` 0.97, `full medium` 7.59, `full max` 11.52, `editing medium` 2.48 credits. A question: 0.23 + 0.0049/s, or 0.1-0.7 on a media already analyzed. An image: 0.37-0.68 at `light`/`medium`, 2.38 at `max`. Always confirm with `/analysis/pricing`.
+
+- The estimate is debited at launch; when the analysis ends, the charge is adjusted to the actual cost, up or down.
+- A reading the workspace already paid for (same depth or deeper; a `full` also covers `script` and `style`) is free and answers at once. A deeper reading later deducts what was paid for the same reading at a lower depth.
+- A media whose length is unknown up front (an audio analyzed for the first time, a URL whose length cannot be read) is priced as 10 minutes; the difference is given back at the end.
+- A failed analysis gives its credits back.
+
+**Reading a large analysis** -- a `full max` of a long video is large. Read `parts=overview` first: its `availability` gives each part's size in tokens. Then ask only what you need: a short view (`sequences.detail=brief`), some entries (`sequences.ids=S03,S04`), a time window (`from=10&to=20`) or some fields (`sequences.fields=shot.shot_size`). For a language model, `format=text` returns a compact text in pages of about `budget_tokens`: call again with `next_query` until it is absent.
+
+```bash
+# 1. Price, then start a full medium analysis of a library video
+curl -X POST "https://app.hoox.video/api/public/v1/analysis/pricing" \
+  -H "Authorization: Bearer $HOOX_API_KEY" -H "Content-Type: application/json" \
+  -d '{"media_id": "ASSET_ID", "reading": "full", "depth": "medium"}'
+# -> { "estimated_credits": 7.59, "eta_s": 152, "cached": false, "balance": 240.5 }
+
+curl -X POST "https://app.hoox.video/api/public/v1/analysis/start" \
+  -H "Authorization: Bearer $HOOX_API_KEY" -H "Content-Type: application/json" \
+  -d '{"media_id": "ASSET_ID", "reading": "full", "depth": "medium"}'
+# -> { "request_id": "REQ_ID", "status": "running", "media_id": "ASSET_ID", "estimated_credits": 7.59, "eta_s": 152 }
+
+# 2. Poll until ready
+curl -H "Authorization: Bearer $HOOX_API_KEY" \
+  "https://app.hoox.video/api/public/v1/analysis/status/REQ_ID"
+
+# 3. Read the script and a short view of the sequences, as text for a model
+curl -G -H "Authorization: Bearer $HOOX_API_KEY" \
+  "https://app.hoox.video/api/public/v1/analysis/ASSET_ID" \
+  -d "parts=script,sequences" -d "sequences.detail=brief" -d "format=text"
+```
+
 ## Webhooks
 
 Pass `webhook_url` in generation/export/avatar requests to receive async POST notifications instead of polling.
@@ -202,7 +316,7 @@ Or for validation errors:
 | Code | Status | Description |
 |------|--------|-------------|
 | `invalid_api_key` | 401 | Invalid or missing API key |
-| `plan_required` | 403 | Enterprise plan required |
+| `plan_required` | 403 | Pro plan or higher required |
 | `insufficient_credits` | 402 | Not enough credits |
 | `rate_limit_exceeded` | 429 | Too many requests |
 | `missing_content` | 400 | No prompt/script/voice_url/avatar_url provided |
@@ -695,6 +809,48 @@ When failed: `{ "status": "failed", "error": { "code": "...", "message": "..." }
 
 ---
 
+### GET /asset/search
+
+Search the media library by what assets show, from a plain-language query. Free. See [Finding Assets in the Library](#finding-assets-in-the-library). [Full docs](https://docs.hoox.video/api-reference/assets/search)
+
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `query` | string | Yes | What to look for, in plain language, any language (2-200 chars) |
+| `type` | string | No | `image`, `video` or `audio` |
+| `folder_id` | string | No | Search one asset folder, subfolders included |
+| `generated` | boolean | No | `true`: AI-generated only; `false`: uploaded or imported only |
+| `created_after` / `created_before` | string | No | ISO 8601 date or datetime (a date alone is midnight UTC) |
+| `limit` | number | No | 1-50, default 15 |
+| `offset` | number | No | Pass the previous response's `next_offset` for the next page |
+
+Response (200) -- best first; fields that do not apply are omitted:
+
+```json
+{
+  "assets": [
+    {
+      "asset_id": "69f13e7f65c23fd09f4bf202",
+      "type": "video",
+      "name": "beach-broll.mp4",
+      "description": "0s: A couple walks barefoot along the shoreline at sunset.\n6s: Close-up of their hands, waves in the background.",
+      "url": "https://cdn.hoox.video/medias/beach-broll.mp4",
+      "folder_id": "6a1f0c2e9b7d4c0012ab34cd",
+      "duration_seconds": 12.4,
+      "matched_at_seconds": 6,
+      "relevance": 0.98
+    }
+  ],
+  "next_offset": 15
+}
+```
+
+- `asset_id` works everywhere an asset is taken: `media.asset_id` in a `sequence_plan`, `references` in `/asset/start`, `media_id` in `/analysis/*`, `/asset/status/{assetId}`.
+- `description` is cut at about 1,000 characters and may be absent on an asset not yet analyzed. `matched_at_seconds`: where the matching scene of a multi-scene video starts. `relevance`: 0-1, checked on the first 30 results only.
+- Only completed assets of the media library are searched (no voices, music or avatars). A new asset becomes searchable shortly after it is added. Only the best few hundred results can be reached: refine the query rather than paging far.
+- Errors: `missing_field` / `invalid_value` / `invalid_format` (400, `field` names the parameter), `not_found` (404, unknown `folder_id`). Rate limit: 120 searches/minute per space.
+
+---
+
 ### POST /folder/create
 
 Create an asset or video folder to organize the library. See [Asset organization & lineage](#asset-organization--lineage).
@@ -961,3 +1117,111 @@ Status values: `pending`, `completed`, `failed`.
   }
 }
 ```
+
+---
+
+## Media Analysis
+
+See [Analyzing a Media](#analyzing-a-media) for when to use it, the readings, the depths and the costs. [Full docs](https://docs.hoox.video/media-analysis/overview)
+
+### POST /analysis/pricing
+
+Price an analysis before starting it. Free. Same body as `/analysis/start`. [Full docs](https://docs.hoox.video/api-reference/analysis/pricing)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `media_id` | string | Conditional | An `asset_id` of the library (from `/asset/search`, `/asset/import`, `/asset/status`), or the `media_id` a URL analysis gave. `media_id` **or** `url` |
+| `url` | string | Conditional | Public `http(s)` URL of a video, image or audio file. Its type comes from the extension (`mp4`, `mov`, `webm`, `m4v`; `jpg`, `jpeg`, `png`, `webp`, `gif`; `mp3`, `m4a`, `wav`, `aac`, `ogg`); any other is priced as a video |
+| `reading` | string | Yes | `question`, `script`, `style`, `full` or `editing` |
+| `depth` | string | Conditional | `light`, `medium` or `max`. Required for every reading but `question` |
+| `question` | string | Conditional | With `reading: "question"` only: one precise question, 3-500 chars |
+
+Response (200): `{ "estimated_credits": 7.59, "eta_s": 152, "cached": false, "balance": 240.5 }`
+
+`estimated_credits` is `0` for a reading already paid for or already running. `cached: true` when nothing has to run (reading already done, or a question about a media the workspace already has a reading of).
+
+### POST /analysis/start
+
+Start one reading at one depth, in the background. **Debits `estimated_credits` at once -- no confirmation step.** Same body as `/analysis/pricing`. [Full docs](https://docs.hoox.video/api-reference/analysis/start)
+
+Response (201):
+
+```json
+{
+  "request_id": "6b0680450f42da24c246131b",
+  "status": "running",
+  "media_id": "6b0680450f42da24c2461250",
+  "estimated_credits": 7.59,
+  "eta_s": 152
+}
+```
+
+- `status: "ready"` at once (with `charged_credits`) for a reading already paid for (free; `request_id` is then the request that paid it), a reading already done for another workspace (full price), or a question about a media already analyzed (with `answer`).
+- Starting the same reading while it runs joins it: same `request_id`, nothing charged again.
+- A `url` is analyzed without being added to the library: `media_id` is absent until the analysis is ready, then given by the status. Import an image or a video with `/asset/import` to keep it.
+- A question's `answer`: `{ "question", "answer", "unknown", "evidence": ["S02: ..."], "deeper_reading" }`. When `unknown` is `true`, `deeper_reading` names the reading that could tell.
+
+Errors: `invalid_input`, `invalid_reading` (missing `depth`, bad `question`), `invalid_source` (both or neither of `media_id`/`url`, non-public URL) -- 400; `insufficient_credits` (402, with `required` and `balance`, nothing started); `media_not_found` (404); `unsupported_media`, `unsupported_reading` (a `script` of an image, a `style` of an audio, an `editing` of anything but a video), `media_too_long` (over 10 minutes) -- 422; `analysis_unavailable` (503, nothing charged, retry).
+
+### GET /analysis/status/{request_id}
+
+Follow an analysis. Poll every 10-30s until `status` is `ready` or `failed`. [Full docs](https://docs.hoox.video/api-reference/analysis/status)
+
+```json
+{
+  "request_id": "6b0680450f42da24c246131b",
+  "media_id": "6b0680450f42da24c2461250",
+  "reading": "full",
+  "depth": "medium",
+  "status": "ready",
+  "estimated_credits": 7.59,
+  "charged_credits": 7.2,
+  "ready": true,
+  "parts_available": ["overview", "script", "transcription", "sequences", "bounds", "persons", "looks", "places", "product", "audio", "style", "extras"]
+}
+```
+
+- Statuses: `queued`, `running` (with `step` and `percent`), `ready`, `failed`.
+- A failed analysis is not an HTTP error: `200` with `status: "failed"`, `charged_credits: 0` (credits given back) and `error.code`: `ANALYSIS_FAILED`, or `MEDIA_LONGER_THAN_PRICED` (the file was more than 10 % longer than priced and the balance did not cover its real length: add credits and start again).
+- For a question, `answer` holds the answer once ready.
+- `404 request_not_found` for an unknown `request_id`.
+
+### GET /analysis/{media_id}
+
+Read an analysis. Free, as often as needed. [Full docs](https://docs.hoox.video/api-reference/analysis/read)
+
+**Parts** (`parts`, comma-separated, default `overview`):
+
+| Part | Holds | Given by |
+|------|-------|----------|
+| `overview` | What the media is, what has been read, the size of each part | always |
+| `script` | What is said: text, voice, structure | `script light`, `full light` |
+| `transcription` | The speech dated word by word, with the diction | `script light`, `full light` |
+| `sequences` | The sequences in order, each with its shot | `full light` |
+| `bounds` | The bounds between sequences | `full light` |
+| `persons` | The people, or the characters of a stylized picture | `full light` |
+| `looks` | Each person's looks: outfit, place, framing | `full medium` |
+| `places` | The places | `full light` |
+| `product` | The advertised product | `full light` |
+| `audio` | Music, voices, voice profile, sound events | `script medium`, `full medium` |
+| `style` | Visual family, styles, art direction, measures | `style light` |
+| `editing` | Transitions, zooms, captions, overlays, dated to the frame | `editing light` |
+| `extras` | Recurring objects, shared takes, other facts | `full medium` |
+
+**Narrowing a read:**
+
+| Param | Description |
+|-------|-------------|
+| `from` / `to` | Time window in seconds, on the dated parts (`script`, `transcription`, `sequences`, `bounds`, `audio`, `editing`) |
+| `<part>.ids` | Only these entries: `sequences.ids=S01,S03`, `persons.ids=P1`, `looks.ids=P1·A`, `places.ids=L1`, `style.ids=da`, `editing.ids=TR3,captions` (max 200) |
+| `<part>.from` / `<part>.to` | A time window for this part only |
+| `<part>.detail` | `brief`: short view of `sequences`, `transcription` or `editing` |
+| `<part>.fields` | On `sequences`, `persons`, `looks`, `places`: only these fields (`sequences.fields=shot.shot_size,motion`) |
+| `format` | `json` (default): the document, not paged. `text`: compact text for a language model, paged |
+| `budget_tokens` | With `format=text`: about the most tokens per page, 1000-20000 (default 20000) |
+
+Response with `format=json`: `{ "media_id", "parts": { "<part>": {...} | null }, "availability": { "<part>": { "available": true, "tokens", "brief_tokens", "block_tokens" } | { "available": false, "given_by": ["full@medium"] } } }`. A part the workspace cannot read yet is `null`, and `given_by` names the readings that would give it.
+
+Response with `format=text`: `{ "media_id", "text", "next", "next_query" }`. While `next_query` is present, call `GET /analysis/{media_id}?{next_query}` for the next page -- never build `<part>.resume` by hand.
+
+Errors: `invalid_input`, `invalid_parts` (400, the message names the problem; an unknown field lists the part's fields), `media_not_found` (404), `analysis_not_found` (404: no reading of this media yet in the workspace -- a question gives no reading, its answer is in its status).
